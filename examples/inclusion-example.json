@@ -1,0 +1,23 @@
+{
+  "spec": "tjmt1",
+  "uuid": "7f4e45a8-8138-47bd-9b2f-6aa5f847f6af",
+  "head": "cd306f976921778926e70eb3b241d7c7be113d3bd820e0bd70d5eb5f7fbb8fce",
+  "leaf_index": 2,
+  "tree_size": 5,
+  "audit_path": [
+    {
+      "side": "right",
+      "hash": "8a6a2a4e9fdaf24aedadefa27a877a6e6ad8fd2e526c586295124399e3d97ce2"
+    },
+    {
+      "side": "left",
+      "hash": "c2f8e590061bdd0f089b0006256d6a49d4d98e3c94b5bbfab07204ff2a64d2b5"
+    },
+    {
+      "side": "right",
+      "hash": "631fd424d11403f45e824989bbd9c965444bd00d648ab81a310a34918126ed65"
+    }
+  ],
+  "root_hash": "66bd27a32a22f8d5e2b5202191441fb02421e121ffbd628592d06d426b15a242",
+  "root_built_at": "2026-06-12 16:54:46"
+}
