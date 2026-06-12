@@ -67,3 +67,12 @@ is anchored in a public, append-only log.
 ## License
 
 MIT
+
+## Try it now
+
+The repo ships a real proof you can verify immediately:
+
+```sh
+./tjverify inclusion examples/inclusion-example.json
+# RESULT: VALID — this timeline head is included in the published tree.
+```
