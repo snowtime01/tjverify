@@ -1,0 +1,255 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * tjverify — independent verifier for TrackJet verifiable timelines.
+ *
+ * Verifies, OFFLINE, two kinds of proof published by trackjet.world:
+ *
+ *   1. tjvt1 chain proof   (GET /api/v1/shipments/{uuid}/proof)
+ *      - genesis recomputation from uuid + your tracking number
+ *      - hash-chain link continuity seal by seal
+ *      - head consistency
+ *      NOTE: the canonical event bytes never leave the server (privacy
+ *      by design), so this checks the chain STRUCTURE; the server-side
+ *      verdict additionally checks the stored events byte-for-byte.
+ *
+ *   2. tjmt1 inclusion proof (GET /api/v1/shipments/{uuid}/inclusion)
+ *      - RFC-6962-style audit path folded up to the Merkle root
+ *      - compared against the root you pass (pin it!) or the one
+ *        embedded in the proof
+ *      Roots are append-only and public (GET /api/v1/transparency/roots);
+ *      a silently rewritten past timeline breaks its old inclusion proof.
+ *
+ * Pure PHP >= 8.0, no dependencies, no network unless you use --fetch.
+ *
+ *   tjverify chain     proof.json --tracking <number>
+ *   tjverify inclusion inclusion.json [--root <hex64>]
+ *   tjverify --help
+ *
+ * Exit codes: 0 = VALID, 1 = INVALID, 2 = usage/input error.
+ */
+
+const SPEC_CHAIN  = 'tjvt1';
+const SPEC_MERKLE = 'tjmt1';
+
+function fail(string $msg, int $code = 2): never
+{
+    fwrite(STDERR, "tjverify: {$msg}\n");
+    exit($code);
+}
+
+function out(string $msg): void
+{
+    fwrite(STDOUT, $msg . "\n");
+}
+
+/** @return array<string, mixed> */
+function readJson(string $path): array
+{
+    $raw = $path === '-' ? stream_get_contents(STDIN) : @file_get_contents($path);
+    if ($raw === false || $raw === '') {
+        fail("cannot read {$path}");
+    }
+    $data = json_decode((string) $raw, true);
+    if (!is_array($data)) {
+        fail("{$path} is not valid JSON");
+    }
+    // The TrackJet API wraps payloads in {data: ...}; unwrap transparently.
+    if (isset($data['data']) && is_array($data['data'])) {
+        $data = $data['data'];
+    }
+    return $data;
+}
+
+// ── tjmt1 Merkle primitives (must mirror trackjet.world exactly) ──────────
+
+function leafHash(string $uuid, string $headHex): string
+{
+    return hash('sha256', "\x00" . strtolower($uuid) . ':' . strtolower($headHex));
+}
+
+function nodeHash(string $leftHex, string $rightHex): string
+{
+    return hash('sha256', "\x01" . $leftHex . $rightHex);
+}
+
+/** @param list<array{side:string, hash:string}> $path */
+function rootFromPath(string $leaf, array $path): string
+{
+    $h = $leaf;
+    foreach ($path as $step) {
+        $side = (string) ($step['side'] ?? '');
+        $sib  = strtolower((string) ($step['hash'] ?? ''));
+        if (preg_match('/^[0-9a-f]{64}$/', $sib) !== 1 || !in_array($side, ['left', 'right'], true)) {
+            fail('malformed audit_path step', 1);
+        }
+        $h = $side === 'left' ? nodeHash($sib, $h) : nodeHash($h, $sib);
+    }
+    return $h;
+}
+
+// ── commands ──────────────────────────────────────────────────────────────
+
+function cmdInclusion(array $args): never
+{
+    $file = $args[0] ?? null;
+    if ($file === null) {
+        fail('usage: tjverify inclusion <inclusion.json|-> [--root <hex64>]');
+    }
+    $pinnedRoot = null;
+    for ($i = 1; $i < count($args); $i++) {
+        if ($args[$i] === '--root' && isset($args[$i + 1])) {
+            $pinnedRoot = strtolower($args[++$i]);
+        }
+    }
+
+    $p = readJson($file);
+    foreach (['uuid', 'head', 'audit_path', 'root_hash'] as $k) {
+        if (!isset($p[$k])) {
+            fail("inclusion proof missing '{$k}'");
+        }
+    }
+    if (($p['spec'] ?? '') !== SPEC_MERKLE) {
+        out("warning: spec is '" . ($p['spec'] ?? '?') . "', expected " . SPEC_MERKLE);
+    }
+
+    $leaf     = leafHash((string) $p['uuid'], (string) $p['head']);
+    $computed = rootFromPath($leaf, (array) $p['audit_path']);
+    $claimed  = strtolower((string) $p['root_hash']);
+    $expected = $pinnedRoot ?? $claimed;
+
+    out('uuid:           ' . $p['uuid']);
+    out('timeline head:  ' . $p['head']);
+    out('leaf hash:      ' . $leaf);
+    out('computed root:  ' . $computed);
+    out('expected root:  ' . $expected . ($pinnedRoot !== null ? '  (pinned by you)' : '  (embedded in proof)'));
+
+    if ($pinnedRoot === null) {
+        out('note: no --root given — verifying against the root embedded in the');
+        out('      proof itself. Pin a root from /api/v1/transparency/roots for');
+        out('      an independent check.');
+    }
+
+    if (hash_equals($expected, $computed)) {
+        out('RESULT: VALID — this timeline head is included in the published tree.');
+        exit(0);
+    }
+    out('RESULT: INVALID — the audit path does NOT fold to the expected root.');
+    exit(1);
+}
+
+function cmdChain(array $args): never
+{
+    $file = $args[0] ?? null;
+    $tracking = null;
+    for ($i = 1; $i < count($args); $i++) {
+        if ($args[$i] === '--tracking' && isset($args[$i + 1])) {
+            $tracking = trim($args[++$i]);
+        }
+    }
+    if ($file === null) {
+        fail('usage: tjverify chain <proof.json|-> --tracking <number>');
+    }
+
+    $p = readJson($file);
+    foreach (['uuid', 'seals', 'head'] as $k) {
+        if (!isset($p[$k])) {
+            fail("chain proof missing '{$k}'");
+        }
+    }
+    if (($p['spec'] ?? '') !== SPEC_CHAIN) {
+        out("warning: spec is '" . ($p['spec'] ?? '?') . "', expected " . SPEC_CHAIN);
+    }
+
+    $uuid  = strtolower((string) $p['uuid']);
+    $seals = (array) $p['seals'];
+    if ($seals === []) {
+        out('RESULT: INVALID — proof contains no seals.');
+        exit(1);
+    }
+
+    // 1. Genesis: recomputable when you supply your tracking number.
+    $genesisOk = null;
+    $first = $seals[0];
+    if ($tracking !== null && $tracking !== '') {
+        $genesis = hash('sha256', SPEC_CHAIN . ':' . $uuid . ':' . $tracking);
+        $genesisOk = hash_equals($genesis, strtolower((string) ($first['prev_hash'] ?? '')));
+        out('genesis check:  ' . ($genesisOk ? 'OK (matches your tracking number)' : 'MISMATCH'));
+        if (isset($p['genesis']) && !hash_equals($genesis, strtolower((string) $p['genesis']))) {
+            out('warning: proof-embedded genesis differs from recomputed genesis');
+        }
+    } else {
+        out('genesis check:  skipped (pass --tracking <number> to verify it)');
+    }
+
+    // 2. Link continuity: seq must be 1..n and each prev_hash must equal
+    //    the previous seal's event_hash.
+    $prev = strtolower((string) ($first['prev_hash'] ?? ''));
+    $n = 0;
+    foreach ($seals as $idx => $s) {
+        $seq  = (int) ($s['seq'] ?? -1);
+        $ph   = strtolower((string) ($s['prev_hash'] ?? ''));
+        $eh   = strtolower((string) ($s['event_hash'] ?? ''));
+        if ($seq !== $idx + 1) {
+            out("RESULT: INVALID — seq gap at position {$idx} (got {$seq}).");
+            exit(1);
+        }
+        if (preg_match('/^[0-9a-f]{64}$/', $ph) !== 1 || preg_match('/^[0-9a-f]{64}$/', $eh) !== 1) {
+            out("RESULT: INVALID — malformed hash at seq {$seq}.");
+            exit(1);
+        }
+        if (!hash_equals($prev, $ph)) {
+            out("RESULT: INVALID — broken link at seq {$seq} (prev_hash does not match).");
+            exit(1);
+        }
+        $prev = $eh;
+        $n++;
+    }
+
+    // 3. Head consistency.
+    $headOk = hash_equals(strtolower((string) $p['head']), $prev);
+    out("link continuity: OK ({$n} seals, unbroken)");
+    out('head check:     ' . ($headOk ? 'OK' : 'MISMATCH'));
+    out('note: canonical event bytes stay on the server by privacy design;');
+    out('      this verifies the chain STRUCTURE. Pair it with the inclusion');
+    out('      proof (tjverify inclusion) to anchor the head in the public,');
+    out('      append-only transparency log.');
+
+    if ($headOk && $genesisOk !== false) {
+        out('RESULT: VALID');
+        exit(0);
+    }
+    out('RESULT: INVALID');
+    exit(1);
+}
+
+function cmdHelp(): never
+{
+    out('tjverify — independent verifier for TrackJet verifiable timelines');
+    out('');
+    out('  tjverify chain     <proof.json|->     --tracking <number>');
+    out('  tjverify inclusion <inclusion.json|-> [--root <hex64>]');
+    out('');
+    out('Fetch the proofs (public, no API key):');
+    out('  curl https://trackjet.world/api/v1/shipments/<uuid>/proof      > proof.json');
+    out('  curl https://trackjet.world/api/v1/shipments/<uuid>/inclusion  > inclusion.json');
+    out('  curl https://trackjet.world/api/v1/transparency/roots          # pin a root');
+    out('');
+    out('Exit codes: 0 valid · 1 invalid · 2 usage error');
+    exit(0);
+}
+
+$argvCopy = $argv;
+array_shift($argvCopy);
+$cmd = $argvCopy[0] ?? '--help';
+array_shift($argvCopy);
+
+match ($cmd) {
+    'chain'          => cmdChain($argvCopy),
+    'inclusion'      => cmdInclusion($argvCopy),
+    '--help', 'help', '-h' => cmdHelp(),
+    default          => fail("unknown command '{$cmd}' (try --help)"),
+};
